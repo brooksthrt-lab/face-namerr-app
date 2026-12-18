@@ -1,0 +1,12 @@
+{
+  "name": "face-namer",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": { "prepare:www": "node prepare.js", "try": "node prepare.js && npx serve www" },
+  "dependencies": {
+    "@capacitor/android": "^6.2.0",
+    "@capacitor/cli": "^6.2.0",
+    "@capacitor/core": "^6.2.0",
+    "@vladmandic/face-api": "^1.7.14"
+  }
+}

@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Face Namer</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{--bg:#0e1517;--panel:#182226;--ink:#e8f0ee;--mute:#8da2a7;--ok:#4fd1a5;--new:#f0a23c;--line:#2b3b40;--eq:#e0603f}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+body{display:flex;flex-direction:column;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+.top{display:flex;align-items:center;gap:8px;padding:10px 12px}
+.top h1{font-size:17px;margin:0;flex:1;font-weight:600}
+button{font:600 14px inherit;font-family:inherit;border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:999px;padding:9px 14px;cursor:pointer}
+button.primary{background:var(--ok);color:#06231a;border-color:var(--ok)}
+button.danger{color:#ff9b86}
+button:focus-visible,input:focus-visible{outline:3px solid var(--new);outline-offset:2px}
+.stage{flex:1;display:flex;align-items:center;justify-content:center;min-height:0;padding:0 8px}
+.wrap{position:relative;width:100%;max-height:100%;background:#000;border-radius:16px;overflow:hidden}
+video,canvas{display:block;width:100%;height:100%}
+canvas{position:absolute;inset:0}
+.status{padding:12px 16px;text-align:center;color:var(--mute);font-size:15px;min-height:46px}
+.status b{color:var(--ink)}
+dialog{border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:18px;padding:18px;width:min(92vw,380px)}
+dialog::backdrop{background:rgba(0,0,0,.6)}
+dialog h2{margin:0 0 6px;font-size:19px}
+dialog p{margin:0 0 12px;color:var(--mute);font-size:14px;line-height:1.4}
+input{width:100%;font:500 18px inherit;font-family:inherit;padding:12px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+.row{display:flex;gap:8px;justify-content:flex-end;margin-top:14px}
+.person{display:flex;align-items:center;gap:8px;padding:10px 0;border-bottom:1px solid var(--line)}
+.person span{flex:1;font-size:16px}
+.person small{color:var(--mute)}
+.thumb{width:44px;height:44px;border-radius:50%;object-fit:cover;background:#000}
+</style>
+</head>
+<body>
+<div class="top">
+  <h1>Face Namer</h1>
+  <button id="flip" aria-label="Switch camera">Flip</button>
+  <button id="people">People (0)</button>
+</div>
+<div class="stage"><div class="wrap" id="wrap"><video id="video" playsinline muted></video><canvas id="cv"></canvas></div></div>
+<div class="status" id="status">Loading face models…</div>
+
+<dialog id="ask">
+  <h2>New face</h2>
+  <p>I don’t know this person yet. Enter their name and I’ll remember them. Only save people who are okay with it.</p>
+  <img id="askThumb" class="thumb" alt="" style="margin-bottom:10px">
+  <input id="nameIn" type="text" placeholder="Name" maxlength="40" autocomplete="off">
+  <div class="row"><button id="skip">Not now</button><button id="saveName" class="primary">Save name</button></div>
+</dialog>
+
+<dialog id="list">
+  <h2>People I remember</h2>
+  <div id="listBody"></div>
+  <div class="row"><button id="wipe" class="danger">Forget everyone</button><button id="closeList">Close</button></div>
+</dialog>
+
+<script src="face-api.js"></script>
+<script>
+"use strict";
+var $=function(i){return document.getElementById(i)};
+var video=$("video"),cv=$("cv"),ctx=cv.getContext("2d");
+var people=[];try{people=JSON.parse(localStorage.getItem("faces")||"[]")}catch(e){}
+var facing="user",stream=null,modalOpen=false,snoozeUntil=0,unknownSince=0,unknownSeen=0,cand=null,ready=false;
+var THRESH=0.5,STRONG=0.38,MAX_SAMPLES=6;
+var opts;
+
+function persist(){try{localStorage.setItem("faces",JSON.stringify(people))}catch(e){$("status").textContent="Couldn’t save to device storage."}}
+function setStatus(h){$("status").innerHTML=h}
+function esc(s){return String(s).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})}
+function countLabel(){$("people").textContent="People ("+people.length+")"}
+
+function match(d){
+  var best=null,bd=9;
+  people.forEach(function(p){p.descs.forEach(function(s){
+    var dist=faceapi.euclideanDistance(d,s);if(dist<bd){bd=dist;best=p}})});
+  return best&&bd<THRESH?{p:best,d:bd}:null}
+
+function snapshot(box){
+  var c=document.createElement("canvas"),pad=box.width*0.25;
+  var x=Math.max(0,box.x-pad),y=Math.max(0,box.y-pad),w=Math.min(video.videoWidth-x,box.width+pad*2),h=Math.min(video.videoHeight-y,box.height+pad*2);
+  c.width=c.height=96;c.getContext("2d").drawImage(video,x,y,w,h,0,0,96,96);
+  return c.toDataURL("image/jpeg",0.7)}
+
+async function startCam(){
+  if(stream)stream.getTracks().forEach(function(t){t.stop()});
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:640},height:{ideal:480}},audio:false});
+    video.srcObject=stream;await video.play();
+    video.style.transform=facing==="user"?"scaleX(-1)":"none";
+    cv.width=video.videoWidth;cv.height=video.videoHeight;
+    $("wrap").style.aspectRatio=video.videoWidth+"/"+video.videoHeight;
+    return true}
+  catch(e){setStatus("Camera is blocked. Allow camera access for this app in your phone’s settings, then reopen it.");return false}}
+
+async function init(){
+  try{
+    opts=new faceapi.TinyFaceDetectorOptions({inputSize:320,scoreThreshold:0.5});
+    await Promise.all([faceapi.nets.tinyFaceDetector.loadFromUri("models"),faceapi.nets.faceLandmark68Net.loadFromUri("models"),faceapi.nets.faceRecognitionNet.loadFromUri("models")])}
+  catch(e){setStatus("Couldn’t load the face models. Reinstall the app or rebuild it.");return}
+  countLabel();
+  if(await startCam()){ready=true;setStatus("Point the camera at a face.");loop()}}
+
+async function loop(){
+  if(ready&&video.readyState>=2){
+    try{
+      var res=await faceapi.detectAllFaces(video,opts).withFaceLandmarks().withFaceDescriptors();
+      draw(res)}catch(e){}}
+  setTimeout(loop,110)}
+
+function draw(res){
+  ctx.clearRect(0,0,cv.width,cv.height);
+  var now=Date.now(),names=[],unknowns=[],mirror=facing==="user";
+  res.forEach(function(r){
+    var b=r.detection.box,m=match(r.descriptor),x=mirror?cv.width-b.x-b.width:b.x;
+    var label,color;
+    if(m){
+      label=m.p.name;color="#4fd1a5";names.push(m.p.name);
+      if(m.d<STRONG&&m.p.descs.length<MAX_SAMPLES&&now-(m.p.lastAdd||0)>2500){
+        m.p.descs.push(Array.from(r.descriptor));m.p.lastAdd=now;persist()}}
+    else{label="Unknown";color="#f0a23c";unknowns.push({d:r.descriptor,box:b})}
+    ctx.lineWidth=3;ctx.strokeStyle=color;ctx.strokeRect(x,b.y,b.width,b.height);
+    ctx.font="600 "+Math.max(16,b.width/6)+"px system-ui,sans-serif";
+    var tw=ctx.measureText(label).width+12,th=Math.max(16,b.width/6)+10;
+    ctx.fillStyle=color;ctx.fillRect(x,b.y-th,tw,th);
+    ctx.fillStyle="#06231a";ctx.fillText(label,x+6,b.y-8)});
+  if(!res.length)setStatus("Point the camera at a face.");
+  else if(names.length)setStatus("I see <b>"+esc(names.join(", "))+"</b>"+(unknowns.length?" and someone new":""));
+  else setStatus("I don’t know this face yet…");
+  /* ask for a name once an unknown face has stayed in view */
+  if(unknowns.length&&!modalOpen&&now>snoozeUntil){
+    unknowns.sort(function(a,b){return b.box.width-a.box.width});cand=unknowns[0];
+    if(!unknownSince||now-unknownSeen>1200)unknownSince=now;
+    unknownSeen=now;
+    if(now-unknownSince>1500)openAsk()}
+  else if(!unknowns.length&&now-unknownSeen>1200)unknownSince=0}
+
+function openAsk(){
+  modalOpen=true;$("askThumb").src=snapshot(cand.box);$("nameIn").value="";
+  $("ask").showModal();setTimeout(function(){$("nameIn").focus()},50)}
+function closeAsk(snooze){
+  $("ask").close();modalOpen=false;unknownSince=0;if(snooze)snoozeUntil=Date.now()+30000}
+function saveName(){
+  var n=$("nameIn").value.trim();
+  if(!n){$("nameIn").focus();return}
+  var existing=people.filter(function(p){return p.name.toLowerCase()===n.toLowerCase()})[0];
+  if(existing){existing.descs.push(Array.from(cand.d))}
+  else people.push({name:n,photo:$("askThumb").src,descs:[Array.from(cand.d)]});
+  persist();countLabel();closeAsk(false)}
+
+function openList(){
+  var b=$("listBody");
+  if(!people.length){b.innerHTML="<p>Nobody yet. When I see a new face, I’ll ask for a name.</p>"}
+  else{b.innerHTML="";people.forEach(function(p,i){
+    var d=document.createElement("div");d.className="person";
+    d.innerHTML='<img class="thumb" alt="" src="'+(p.photo||"")+'"><span>'+esc(p.name)+' <small>'+p.descs.length+' samples</small></span>';
+    var x=document.createElement("button");x.textContent="Forget";x.className="danger";
+    x.onclick=function(){people.splice(i,1);persist();countLabel();openList()};
+    d.appendChild(x);b.appendChild(d)})}
+  modalOpen=true;$("list").showModal()}
+
+$("saveName").onclick=saveName;
+$("nameIn").addEventListener("keydown",function(e){if(e.key==="Enter")saveName()});
+$("skip").onclick=function(){closeAsk(true)};
+$("ask").addEventListener("cancel",function(){modalOpen=false;snoozeUntil=Date.now()+30000;unknownSince=0});
+$("people").onclick=openList;
+$("closeList").onclick=function(){$("list").close();modalOpen=false};
+$("list").addEventListener("cancel",function(){modalOpen=false});
+$("wipe").onclick=function(){if(people.length&&$("wipe").dataset.sure!=="1"){$("wipe").dataset.sure="1";$("wipe").textContent="Tap again to confirm";return}
+  people=[];persist();countLabel();$("wipe").dataset.sure="0";$("wipe").textContent="Forget everyone";openList()};
+$("flip").onclick=async function(){facing=facing==="user"?"environment":"user";ready=false;if(await startCam())ready=true};
+init();
+</script>
+</body>
+</html>
